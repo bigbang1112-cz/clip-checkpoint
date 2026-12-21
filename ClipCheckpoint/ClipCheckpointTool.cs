@@ -1,4 +1,4 @@
-﻿using ClipCheckpoint.Exceptions;
+using ClipCheckpoint.Exceptions;
 using ClipCheckpoint.Externsions;
 using GBX.NET;
 using GBX.NET.Engines.Control;
@@ -63,8 +63,13 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
 
     public NodeFile<CGameCtnMediaClip> Produce()
     {
-        var ghost = ghosts.First();
-        var deltaGhost = ghosts.Skip(1).FirstOrDefault();
+        var ghost = ghosts.FirstOrDefault(x => x.Checkpoints is { Length: > 0 })
+            ?? ghosts.FirstOrDefault()
+            ?? throw new NoGhostException();
+        var deltaGhost = ghosts
+            .SkipWhile(x => !ReferenceEquals(x, ghost))
+            .Skip(1)
+            .FirstOrDefault(x => x.Checkpoints is { Length: > 0 });
 
         //Console.Write("Extracting number of laps... ");
         var laps = GetNumberOfLaps(ghost.Validate_RaceSettings);
@@ -107,11 +112,13 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         var checkpointCountPerLap = checkpoints.Length / laps;
         //Console.WriteLine("Checkpoint count per lap: " + checkpointCountPerLap);
 
+        var deltaCheckpointCount = otherGhostCpTimes is null ? 0 : Math.Min(checkpoints.Length, otherGhostCpTimes.Length);
+
         var textMediaBlocks = new CGameCtnMediaBlockText[checkpointCount];
         var textShadowMediaBlocks = new CGameCtnMediaBlockText[checkpointCount]; // TODO: layering
         var textMultilapMediaBlocks = new CGameCtnMediaBlockText[checkpoints.Length - checkpointCountPerLap];
-        var textDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaGhost is null ? 0 : checkpoints.Length];
-        var textDeltaDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaGhost is null ? 0 : checkpoints.Length - 1];
+        var textDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaCheckpointCount];
+        var textDeltaDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaCheckpointCount > 0 ? deltaCheckpointCount - 1 : 0];
         var soundMediaBlocks = new CGameCtnMediaBlockSound[Config.IncludeSound ? checkpointCount : 0];
 
         var textMultilapCrossMediaBlocks = new CGameCtnMediaBlockText[laps > 0 ? laps - 1 : 0];
@@ -174,9 +181,9 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
                 }
             }
 
-            if (deltaGhost is not null)
+            if (otherGhostCpTimes is not null && i < otherGhostCpTimes.Length)
             {
-                var otherGhostTime = otherGhostCpTimes![i];
+                var otherGhostTime = otherGhostCpTimes[i];
 
                 // Calculate interval 
                 var interval = cp.Time.GetValueOrDefault() - otherGhostTime;
