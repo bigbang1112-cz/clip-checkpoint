@@ -1,14 +1,13 @@
-﻿using ClipCheckpoint.Exceptions;
+using ClipCheckpoint.Exceptions;
 using ClipCheckpoint.Externsions;
 using GBX.NET;
 using GBX.NET.Engines.Control;
 using GBX.NET.Engines.Game;
 using GbxToolAPI;
 using System.Diagnostics;
-using System.Drawing;
 using System.Xml;
 using TmEssentials;
-using static System.Net.Mime.MediaTypeNames;
+using GameVersion = GbxToolAPI.GameVersion;
 
 namespace ClipCheckpoint;
 
@@ -30,10 +29,22 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         map = replay.Challenge;
     }
 
-    public ClipCheckpointTool(IEnumerable<CGameCtnReplayRecord> replays) : this(replays.SelectMany(x => x.GetGhosts().Take(1)))
+    public ClipCheckpointTool(IEnumerable<CGameCtnReplayRecord> replays) : this(replays.SelectMany(GetPrimaryGhostOrEmpty))
     {
         this.replays = replays;
         map = replays.First().Challenge;
+    }
+
+    public ClipCheckpointTool(CGameCtnReplayRecord replay, CGameCtnGhost ghost) : this(GetPrimaryGhostOrEmpty(replay).Append(ghost))
+    {
+        replays = Enumerable.Repeat(replay, 1);
+        map = replay.Challenge;
+    }
+
+    public ClipCheckpointTool(CGameCtnGhost ghost, CGameCtnReplayRecord replay) : this(GetPrimaryGhostOrEmpty(replay).Prepend(ghost))
+    {
+        replays = Enumerable.Repeat(replay, 1);
+        map = replay.Challenge;
     }
 
     public ClipCheckpointTool(CGameCtnGhost ghost) : this(Enumerable.Repeat(ghost, 1))
@@ -45,6 +56,13 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
     {
         this.ghosts = ghosts;
         replays = Enumerable.Empty<CGameCtnReplayRecord>();
+    }
+
+    private static IEnumerable<CGameCtnGhost> GetPrimaryGhostOrEmpty(CGameCtnReplayRecord replay)
+    {
+        var replayGhosts = replay.GetGhosts();
+        var primary = replayGhosts.FirstOrDefault(x => x.Checkpoints is { Length: > 0 }) ?? replayGhosts.FirstOrDefault();
+        return primary is null ? Enumerable.Empty<CGameCtnGhost>() : Enumerable.Repeat(primary, 1);
     }
 
     public ValueTask LoadAssetsAsync()
@@ -64,8 +82,13 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
 
     public NodeFile<CGameCtnMediaClip> Produce()
     {
-        var ghost = ghosts.First();
-        var deltaGhost = ghosts.Skip(1).FirstOrDefault();
+        var ghost = ghosts.FirstOrDefault(x => x.Checkpoints is { Length: > 0 })
+            ?? ghosts.FirstOrDefault()
+            ?? throw new NoGhostException();
+        var deltaGhost = ghosts
+            .SkipWhile(x => !ReferenceEquals(x, ghost))
+            .Skip(1)
+            .FirstOrDefault(x => x.Checkpoints is { Length: > 0 });
 
         //Console.Write("Extracting number of laps... ");
         var laps = GetNumberOfLaps(ghost.Validate_RaceSettings);
@@ -76,8 +99,8 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         var isFromTM2 = GameVersion.IsManiaPlanet(ghost);
         //Console.WriteLine(isFromTM2 ? "Ghost is from TM2 or higher version." : "Ghost is from TMUF or lower version.");
 
-        var checkpointSoundFileRef = default(FileRef);
-        var lapSoundFileRef = default(FileRef);
+        var checkpointSoundFileRef = default(PackDesc);
+        var lapSoundFileRef = default(PackDesc);
 
         if (Config.IncludeSound)
         {
@@ -108,11 +131,13 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         var checkpointCountPerLap = checkpoints.Length / laps;
         //Console.WriteLine("Checkpoint count per lap: " + checkpointCountPerLap);
 
+        var deltaCheckpointCount = otherGhostCpTimes is null ? 0 : Math.Min(checkpoints.Length, otherGhostCpTimes.Length);
+
         var textMediaBlocks = new CGameCtnMediaBlockText[checkpointCount];
         var textShadowMediaBlocks = new CGameCtnMediaBlockText[checkpointCount]; // TODO: layering
         var textMultilapMediaBlocks = new CGameCtnMediaBlockText[checkpoints.Length - checkpointCountPerLap];
-        var textDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaGhost is null ? 0 : checkpoints.Length];
-        var textDeltaDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaGhost is null ? 0 : checkpoints.Length - 1];
+        var textDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaCheckpointCount];
+        var textDeltaDeltaMediaBlocks = new CGameCtnMediaBlockText[deltaCheckpointCount > 0 ? deltaCheckpointCount - 1 : 0];
         var soundMediaBlocks = new CGameCtnMediaBlockSound[Config.IncludeSound ? checkpointCount : 0];
 
         var textMultilapCrossMediaBlocks = new CGameCtnMediaBlockText[laps > 0 ? laps - 1 : 0];
@@ -175,9 +200,9 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
                 }
             }
 
-            if (deltaGhost is not null)
+            if (otherGhostCpTimes is not null && i < otherGhostCpTimes.Length)
             {
-                var otherGhostTime = otherGhostCpTimes![i];
+                var otherGhostTime = otherGhostCpTimes[i];
 
                 // Calculate interval 
                 var interval = cp.Time.GetValueOrDefault() - otherGhostTime;
@@ -298,7 +323,10 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         var forManiaPlanet = GameVersion.IsManiaPlanet(ghost);
         var dir = forManiaPlanet ? "Replays/Clips/ClipCheckpoint" : "Tracks/ClipCheckpoint";
 
-        return new(clip, $"{dir}/{validFileName}", forManiaPlanet);
+        return new(clip, $"{dir}/{validFileName}", forManiaPlanet)
+        {
+            WriteSettings = new() { PackDescVersion = Config.Legacy ? (byte)1 : (byte)2 }
+        };
     }
 
     private CGameCtnMediaBlockText CreateDeltaMediaBlock(TimeSpan time, bool isFromTM2, TimeSpan interval, Vec2 offsetPosition, Vec2 scale)
@@ -343,11 +371,14 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         {
             for (var i = 0; i < mediaBlocks.Length - 1; i++)
             {
-                var mediaBlock = mediaBlocks[i];
-                var nextMediaBlock = mediaBlocks[i + 1];
+                if (mediaBlocks[i]?.Effect?.Keys is not { Count: > 0 } keys
+                    || mediaBlocks[i + 1]?.Effect?.Keys is not { Count: > 0 } nextKeys)
+                {
+                    continue;
+                }
 
-                var endingKey = mediaBlock.Effect.Keys.Last();
-                var nextStartingKey = nextMediaBlock.Effect.Keys.First();
+                var endingKey = keys[^1];
+                var nextStartingKey = nextKeys[0];
 
                 if (nextStartingKey.Time >= endingKey.Time)
                     continue;
@@ -356,8 +387,8 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
 
                 if (timeDifference > Config.AnimationOutLength)
                 {
-                    mediaBlock.Effect.Keys.RemoveAt(mediaBlock.Effect.Keys.Count - 1);
-                    mediaBlock.Effect.Keys.Last().Time = nextStartingKey.Time;
+                    keys.RemoveAt(keys.Count - 1);
+                    keys[^1].Time = nextStartingKey.Time;
                     continue;
                 }
 
@@ -370,11 +401,14 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
     {
         for (var i = 0; i < mediaBlocks.Length - 1; i++)
         {
-            var mediaBlock = mediaBlocks[i];
-            var nextMediaBlock = mediaBlocks[i + 1];
+            if (mediaBlocks[i]?.Keys is not { Count: > 0 } keys
+                || mediaBlocks[i + 1]?.Keys is not { Count: > 0 } nextKeys)
+            {
+                continue;
+            }
 
-            var endingKey = mediaBlock.Keys.Last();
-            var nextStartingKey = nextMediaBlock.Keys.First();
+            var endingKey = keys[^1];
+            var nextStartingKey = nextKeys[0];
 
             if (nextStartingKey.Time < endingKey.Time)
             {
@@ -383,7 +417,7 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         }
     }
 
-    private FileRef CreateCheckpointSoundFileRef()
+    private PackDesc CreateCheckpointSoundFileRef()
     {
         var soundUrl = map?.Collection.ToString() switch
         {
@@ -396,18 +430,16 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         return CreateSoundFileRef(soundUrl);
     }
 
-    private FileRef CreateLapSoundFileRef()
+    private PackDesc CreateLapSoundFileRef()
     {
         return CreateSoundFileRef("https://gbx.bigbang1112.cz/assets/tools/clip-checkpoint/Sounds/RaceLap.ogg");
     }
 
-    private FileRef CreateSoundFileRef(string soundUrl)
+    private PackDesc CreateSoundFileRef(string soundUrl)
     {
-        return new FileRef(
-            version: Config.Legacy ? (byte)1 : (byte)2,
-            checksum: FileRef.DefaultChecksum,
-            filePath: (GameVersion.IsManiaPlanet(ghosts.First()) ? "Media" : "MediaTracker") + @"\Sounds\ClipCheckpoint\" + Path.GetFileName(soundUrl),
-            locatorUrl: soundUrl);
+        return new PackDesc(
+            FilePath: (GameVersion.IsManiaPlanet(ghosts.First()) ? "Media" : "MediaTracker") + @"\Sounds\ClipCheckpoint\" + Path.GetFileName(soundUrl),
+            LocatorUrl: soundUrl);
     }
 
     private CGameCtnMediaBlockText CreateLapMediaBlock(TimeSpan time, CGameCtnGhost.Checkpoint[] checkpoints, int currentCheckpointIndex, int checkpointCountPerLap, bool isFromTM2)
@@ -490,34 +522,21 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
             });
         }
 
-        var effectBuilder = CControlEffectSimi.Create()
-            .WithKeys(keys)
-            .Centered();
-
-        var effect = Config.Legacy
-            ? effectBuilder.ForTMSX().Build()
-            : effectBuilder.ForTMUF().Interpolated().Build();
-
-        var mediaBlockBuilder = CGameCtnMediaBlockText.Create(effect)
-            .WithText(lapText)
-            .WithColor(new(Config.LapCounterColor.X, Config.LapCounterColor.Y, Config.LapCounterColor.Z));
-
-        return Config.Legacy
-            ? mediaBlockBuilder.ForTMSX().Build()
-            : mediaBlockBuilder.ForTMUF().Build();
+        return CreateTextMediaBlock(keys, lapText, new(Config.LapCounterColor.X, Config.LapCounterColor.Y, Config.LapCounterColor.Z));
     }
 
-    private CGameCtnMediaBlockSound CreateCheckpointSoundMediaBlock(TimeSpan time, FileRef soundFileRef)
+    private CGameCtnMediaBlockSound CreateCheckpointSoundMediaBlock(TimeSpan time, PackDesc soundFileRef)
     {
         var soundKeys = GetCheckpointSoundMediaBlockKeys(time);
 
         var soundBuilder = CGameCtnMediaBlockSound.Create()
             .WithSound(soundFileRef)
+            .WithPlayCount(1)
             .WithKeys(soundKeys);
 
         return Config.Legacy
             ? soundBuilder.ForTMSX().Build()
-            : soundBuilder.ForTMUF().Build();
+            : soundBuilder.ForTMF().Build();
     }
 
     private CGameCtnMediaBlockSound.Key[] GetCheckpointSoundMediaBlockKeys(TimeSpan time)
@@ -538,11 +557,12 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
     private CGameCtnMediaClip CreateMediaClip(List<CGameCtnMediaTrack> tracks)
     {
         var clipBuilder = CGameCtnMediaClip.Create()
-            .WithTracks(tracks);
+            .WithName("Unnamed clip")
+            .WithTracks(tracks.AsEnumerable());
 
         return Config.Legacy
             ? clipBuilder.ForTMSX().Build()
-            : clipBuilder.ForTMUF().Build();
+            : clipBuilder.ForTMF().Build();
     }
 
     private CGameCtnMediaTrack CreateMediaTrack(CGameCtnMediaBlock[] blocks, string name)
@@ -551,9 +571,15 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
             .WithName(name)
             .WithBlocks(blocks);
 
-        return Config.Legacy
-            ? builder.ForTMSX().Build()
-            : builder.ForTMUF().Build();
+        if (!Config.Legacy)
+        {
+            return builder.ForTMF().Build();
+        }
+
+        var track = builder.ForTMSX().Build();
+        // Checkpoint tracks use the TMSX layout without the builder's ghost chunk.
+        track.RemoveChunk<CGameCtnMediaTrack.Chunk24062000>();
+        return track;
     }
 
     private CGameCtnMediaBlockText CreateCheckpointTextMediaBlock(
@@ -565,22 +591,27 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         Vec2? scale = null)
     {
         var keys = GetCheckpointTextMediaBlockKeys(time, offsetPosition, offsetDepth, scale, color.W);
+        return CreateTextMediaBlock(keys, text, new(color.X, color.Y, color.Z));
+    }
 
+    private CGameCtnMediaBlockText CreateTextMediaBlock(List<CControlEffectSimi.Key> keys, string text, Vec3 color)
+    {
         var effectBuilder = CControlEffectSimi.Create()
             .WithKeys(keys)
-            .Centered();
+            .WithCentered(true);
 
         var effect = Config.Legacy
             ? effectBuilder.ForTMSX().Build()
-            : effectBuilder.ForTMUF().Interpolated().Build();
+            : effectBuilder.ForTMF().WithIsInterpolated(true).Build();
 
-        var mediaBlockBuilder = CGameCtnMediaBlockText.Create(effect)
+        var mediaBlockBuilder = CGameCtnMediaBlockText.Create()
+            .WithEffect(effect)
             .WithText(text)
-            .WithColor(new(color.X, color.Y, color.Z));
+            .WithColor(color);
 
         return Config.Legacy
             ? mediaBlockBuilder.ForTMSX().Build()
-            : mediaBlockBuilder.ForTMUF().Build();
+            : mediaBlockBuilder.ForTMF().Build();
     }
 
     private List<CControlEffectSimi.Key> GetCheckpointTextMediaBlockKeys(TimeSingle time,
@@ -654,8 +685,6 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
 
     private int GetNbLapsFromMap()
     {
-        return map?.TMObjective_IsLapRace.GetValueOrDefault() == true
-            ? map.TMObjective_NbLaps.GetValueOrDefault()
-            : 1;
+        return map is { IsLapRace: true, NbLaps: int laps } && laps > 0 ? laps : 1;
     }
 }
