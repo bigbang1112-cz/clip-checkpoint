@@ -29,10 +29,22 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
         map = replay.Challenge;
     }
 
-    public ClipCheckpointTool(IEnumerable<CGameCtnReplayRecord> replays) : this(replays.SelectMany(x => x.GetGhosts().Take(1)))
+    public ClipCheckpointTool(IEnumerable<CGameCtnReplayRecord> replays) : this(replays.SelectMany(GetPrimaryGhostOrEmpty))
     {
         this.replays = replays;
         map = replays.First().Challenge;
+    }
+
+    public ClipCheckpointTool(CGameCtnReplayRecord replay, CGameCtnGhost ghost) : this(GetPrimaryGhostOrEmpty(replay).Append(ghost))
+    {
+        replays = Enumerable.Repeat(replay, 1);
+        map = replay.Challenge;
+    }
+
+    public ClipCheckpointTool(CGameCtnGhost ghost, CGameCtnReplayRecord replay) : this(GetPrimaryGhostOrEmpty(replay).Prepend(ghost))
+    {
+        replays = Enumerable.Repeat(replay, 1);
+        map = replay.Challenge;
     }
 
     public ClipCheckpointTool(CGameCtnGhost ghost) : this(Enumerable.Repeat(ghost, 1))
@@ -44,6 +56,13 @@ public class ClipCheckpointTool : ITool, IHasOutput<NodeFile<CGameCtnMediaClip>>
     {
         this.ghosts = ghosts;
         replays = Enumerable.Empty<CGameCtnReplayRecord>();
+    }
+
+    private static IEnumerable<CGameCtnGhost> GetPrimaryGhostOrEmpty(CGameCtnReplayRecord replay)
+    {
+        var replayGhosts = replay.GetGhosts();
+        var primary = replayGhosts.FirstOrDefault(x => x.Checkpoints is { Length: > 0 }) ?? replayGhosts.FirstOrDefault();
+        return primary is null ? Enumerable.Empty<CGameCtnGhost>() : Enumerable.Repeat(primary, 1);
     }
 
     public ValueTask LoadAssetsAsync()
